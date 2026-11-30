@@ -3,6 +3,6 @@ __all__ = ["RestictedAdditiveInstance","TraversalAllocation","RAItemGenerators",
 
 # Import the submodules
 from .RestrictedAdditiveInstance import RestrictedAdditiveInstance
-from .TraversalAllocation import traversal_allocation
+from .TraversalAllocation import random_pick_traversal_allocation, allocation_stats
 from .RAItemGenerators import generateRandomItems, generateItemsOfDefinedOrder, generateItemValues_1_order_N_ranges, generateItemValues_N_orders_1_range
 from .RAGeneratorsFromUserInput import user_input_generateRandomItems, user_input_generateItemsOfDefinedOrder, user_input_generateItemValues_1_order_N_ranges, user_input_generateItemValues_N_orders_1_range

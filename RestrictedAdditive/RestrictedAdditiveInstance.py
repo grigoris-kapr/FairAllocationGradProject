@@ -2,6 +2,8 @@ from hyperdb import HypergraphDB
 import heapq
 from typing import Dict, List, Optional
 import MMS
+import json
+from pathlib import Path
 
 # A class representing one instance of the problem
 #
@@ -124,7 +126,7 @@ class RestrictedAdditiveInstance:
     # n' is the number of agents that are competing for said items (including queried agent).
     def get_agent_proportional_share(self, agentID:int):
         max_value = self.get_agent_max_value(agentID)
-        agents_competing = len(self.graph.nbr_v(agentID)) + 1 # +1 to include themselves
+        agents_competing = len(self.graph.nbr_v(agentID, exclude_self=False))
         return max_value / agents_competing
 
     def get_agent_IDs(self):
@@ -135,13 +137,23 @@ class RestrictedAdditiveInstance:
 
     # If ret_dict set to true, uses HypergraphDB's to_hif function to return a formated dict.
     # Otherwise, saves the same in the file path specified as a json file.
-    def save(self, save_dir:str="", ret_dict:bool=False):
-        if save_dir == "" and not ret_dict:
+    def save(self, save_dir:Path=None, ret_dict:bool=False):
+        if save_dir is None and not ret_dict:
             raise ValueError("Must provide save_dir or set ret_dict to True.")
+
+        save_data = {}
+        save_data["num_items"] = self.num_items
+        save_data["num_items_ever_added"] = self.num_items_ever_added
+        save_data["complete"] = self.complete
+        save_data["mms_were_manually_provided"] = self.mms_were_manually_provided
+        save_data["graph_data"] = self.graph.to_hif()
+        # heaps don't need to be saved; can be recreated on load to save on space
+
         if not ret_dict:
-            self.graph.to_hif(save_dir)
+            with open(save_dir, "w", encoding="utf-8") as f:
+                json.dump(save_data, f, ensure_ascii=False, indent=2)
         else:
-            return self.graph.to_hif()
+            return save_data
 
     # Returns the first item at top of the respective heap that wasn't allocated. 
     # Requested heap must have unallocated items or a ValueError will be raised.
@@ -190,9 +202,38 @@ class RestrictedAdditiveInstance:
     def agent_has_item_available(self, agentID: int):
         return self.graph.degree_v(agentID) > 0 # this is sufficient since all allocated items are always deleted
 
-    # load from file. see save()
-    def load(self):
-        raise NotImplementedError("Can't load instance directly from file.")
+    # load from file or dict. see save()
+    @classmethod
+    def load(
+        cls, 
+        load_path: Path | str | None = None, 
+        load_data: dict | None = None
+    ):
+        if load_data is None:
+            if load_path is None:
+                raise ValueError("Must provide either load_path or load_data.")
+            path = Path(load_path)
+            if not path.is_file():
+                raise FileNotFoundError(f"Expected a JSON file at: {path}")
+            with path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = load_data
+
+        if not isinstance(data, dict):
+            raise TypeError(f"Expected loaded data to be a dict, got {type(data).__name__}.")
+
+        new_instance = RestrictedAdditiveInstance()
+        new_instance.graph.from_hif(load_data["graph_data"])
+        new_instance.num_items = load_data["num_items"]
+        new_instance.num_items_ever_added = load_data["num_items_ever_added"]
+        new_instance.mms_were_manually_provided = load_data["mms_were_manually_provided"]
+
+        # mark as completed and re-create item heaps
+        if load_data["complete"]:
+            new_instance.mark_completed()
+
+        return new_instance 
 
     def input_agents_MMS(self, preprocessed_MMS_values: dict):
         for agentID in preprocessed_MMS_values:
@@ -213,7 +254,7 @@ class RestrictedAdditiveInstance:
                 for itemID in edge_data:
                     item_values.append(edge_data[itemID]["val"])
 
-            agents_competing = len(self.graph.nbr_v(agentID)) + 1 # +1 to include themselves
+            agents_competing = len(self.graph.nbr_v(agentID, exclude_self=False))
 
             mms = MMS.AdditiveMMSSolver(agents_competing, item_values, symmetry_opt).mms_additive()
 

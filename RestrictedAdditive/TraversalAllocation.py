@@ -3,7 +3,13 @@ from hyperdb import HypergraphDB
 import random
 from typing import Dict, List, Optional
 
-def _random_pick_tr_al(problem_instance:RestrictedAdditiveInstance, seed:Optional[int]=None):
+# A family of algorithms that traverse the graph and allocate 1 item for every iteration. 
+
+
+# Each agent gets their best item allocated. 
+# On each edge, pick one agent at random (except whoever got that item allocated to them).
+# On a dead-end, pick a random agent with items available.
+def random_pick_traversal_allocation(problem_instance:RestrictedAdditiveInstance, seed:Optional[int]=None):
     if seed:
         random.seed(seed)
 
@@ -39,78 +45,37 @@ def _random_pick_tr_al(problem_instance:RestrictedAdditiveInstance, seed:Optiona
         agents_to_pick_from = (agent for agent in agents_interested if agent != current_agent_id)
         agents_to_pick_from = problem_instance.filter_agents_by_items_available(agents_to_pick_from)
         
-        print(f"Iteration {i}: agent {current_agent_id} picked item i{itemID}:v{value}:{agents_interested}.")
+        # print(f"Iteration {i}: agent {current_agent_id} picked item i{itemID}:v{value}:{agents_interested}.")
 
     return allocation, agent_values
 
 
+def allocation_stats(allocation:List[List[int]], agent_values:Dict[int,int], instance:RestrictedAdditiveInstance):
+    agent_IDs = instance.get_agent_IDs()
 
-# A family of algorithms that traverse the graph and allocate 1 item for every iteration. 
-# Criteria change depending on 'algorithm' parameter.
-def traversal_allocation(
-        problem_instance: RestrictedAdditiveInstance, # an instance of the problem
-        save_dir: Optional[str] = None, # directory to save instance hypergraph and potentially load for MMS calculations
-        algorithm: Optional[str] = None, # algorithm to use. Implemented algorithms: {"Random Pick"}
-        seed: Optional[int] = None, # seed to be used for random 
-    ):
-    # check valid algorithm
-    algs_implemented = {"Random Pick"}
-    if algorithm:
-        if algorithm not in algs_implemented:
-            raise ValueError("\"" + algorithm + "\" does not corespond to one of the implemented algorithms.")
-    else:
-        # default to Random Pick
-        algorithm = "Random Pick"
+    allocation_stats = {}
 
-    if not problem_instance.mms_were_manually_provided:
-        # save original instance for later recall as we're going to edit it
-        problem_instance.save(save_dir)
-
-    # calculate proportional share per agent to compare to allocated value and determine if we'll need to find exact MMS
-    proportional_shares = {}
-    for agentID in problem_instance.get_agent_IDs():
-        proportional_shares[agentID] = problem_instance.get_agent_proportional_share(agentID)
-
-    # call the algorithm function requested
-    allocation = {}
-    agent_values = {}
-    if algorithm == "Random Pick":
-        allocation, agent_values = _random_pick_tr_al(problem_instance, seed)
-
-    agents_for_MMS_comp = []
-    for agentID in problem_instance.get_agent_IDs():
-        if agent_values[agentID] < proportional_shares[agentID]:
-            agents_for_MMS_comp.append(agentID)
+    allocation_stats["num_proportional_share"] = 0
+    allocation_stats["num_MMS"] = 0
+    agents_to_check_MMS = []
+    for agent in agent_IDs:
+        if agent_values[agent] > instance.get_agent_proportional_share(agent):
+            allocation_stats["num_proportional_share"] += 1
+            allocation_stats["num_MMS"] += 1
         else:
-            print(f"Met proportional share for agent {agentID}")
+            agents_to_check_MMS.append(agent)
 
-    met_all_MMS = True
-    if len(agents_for_MMS_comp) > 0:
-        if not problem_instance.mms_were_manually_provided:
-            instance_MMS_compare = RestrictedAdditiveInstance.load(save_dir)
-        else:
-            instance_MMS_compare = problem_instance
+    # can do in paralel
+    for agent in agents_to_check_MMS:
+        if agent_values[agent] > instance.MMS(agent):
+            allocation_stats["num_MMS"] += 1
 
-        # this is gonna be the slow part.
-        # can make it multithreaded
-        for agentID in agents_for_MMS_comp:
-            if instance_MMS_compare.MMS(agentID) > agent_values[agentID]:
-                met_all_MMS = False
-                print(f"Failed to meet MMS for agent {agentID}: \n\
-                      MMS: {instance_MMS_compare.MMS(agentID)} \n\
-                      value: {agent_values[agentID]}")
-            else:
-                print(f"Met MMS for agent {agentID}")
+    total_agents = len(agent_IDs)
+    allocation_stats["fraction_met_proportional_share"] = allocation_stats["num_proportional_share"] / total_agents
+    allocation_stats["fraction_met_MMS"] = allocation_stats["num_MMS"] / total_agents
 
-    if met_all_MMS:
-        print("Met all MMS!")
-    else:
-        print("Failed to meet at least one agent's MMS :(")
 
-    return allocation, agent_values
-
-    
-        
+    return allocation_stats
 
 
     
