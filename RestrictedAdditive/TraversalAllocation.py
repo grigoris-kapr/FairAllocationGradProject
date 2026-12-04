@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 # On each edge, pick one agent at random (except whoever got that item allocated to them).
 # On a dead-end, pick a random agent with items available.
 def random_pick_traversal_allocation(problem_instance:RestrictedAdditiveInstance, seed:Optional[int]=None):
-    if seed:
+    if seed is not None:
         random.seed(seed)
 
     agent_ids = problem_instance.get_agent_IDs() # used to make allocation
@@ -33,6 +33,7 @@ def random_pick_traversal_allocation(problem_instance:RestrictedAdditiveInstance
         else:
             current_agent_id = random.choice(agents_with_items)
             while not problem_instance.agent_has_item_available(current_agent_id):
+                # print(f"\tAgent {current_agent_id} has no items available, picking another agent.")
                 agents_with_items.remove(current_agent_id)
                 current_agent_id = random.choice(agents_with_items)
 

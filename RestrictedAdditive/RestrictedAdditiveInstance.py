@@ -35,6 +35,8 @@ class RestrictedAdditiveInstance:
             raise ValueError("Problem Instance was already marked as completed. No additions can be made.")
         if agentID in self.get_agent_IDs():
             raise ValueError(f"An agent with ID {agentID} is already present in the graph.")
+        if agentID <= 0:
+            raise ValueError(f"Agent IDs must be a positive integers.")
 
         self.graph.add_v(agentID, metadata)
 
@@ -135,6 +137,17 @@ class RestrictedAdditiveInstance:
     def num_agents(self):
         return self.graph.num_v
 
+    # HypergraphDB can't handle loading single agent edges.
+    # On save we use an agent 0 to force them into two-agent edges.
+    # Now we need to remove agent 0 and replace any edges that contain it.   
+    def clear_agent_0_save_load_workaround(self):
+        for edge in self.graph.all_e:
+            if 0 in edge:
+                new_edge = tuple(agent_id for agent_id in edge if agent_id != 0)
+                self.graph.add_e(new_edge, self.graph._e_data[edge])
+                self.graph.remove_e(edge)
+        self.graph.remove_v(0)
+
     # If ret_dict set to true, uses HypergraphDB's to_hif function to return a formated dict.
     # Otherwise, saves the same in the file path specified as a json file.
     def save(self, save_dir:Path=None, ret_dict:bool=False):
@@ -146,7 +159,26 @@ class RestrictedAdditiveInstance:
         save_data["num_items_ever_added"] = self.num_items_ever_added
         save_data["complete"] = self.complete
         save_data["mms_were_manually_provided"] = self.mms_were_manually_provided
-        save_data["graph_data"] = self.graph.to_hif()
+
+        # HypergraphDB can't handle loading single agent edges.
+        # Use an agent 0 to force them into two-agent edges.
+        if any(len(edge) == 1 for edge in self.graph.all_e):
+            self.graph.add_v(0, {"name":"DELETE AFTER LOADING."})
+            for edge in self.graph.all_e:
+                if len(edge) == 1:
+                    agentID = edge[0]
+                    self.graph.add_e((agentID, 0), self.graph._e_data[edge])
+                    self.graph.remove_e(edge)
+
+            # Only now can we save the graph itself
+            save_data["graph_data"] = self.graph.to_hif()
+
+            # return graph to original state
+            self.clear_agent_0_save_load_workaround()
+        else:
+            # No single agent edges, so we can save the graph directly
+            save_data["graph_data"] = self.graph.to_hif()
+
         # heaps don't need to be saved; can be recreated on load to save on space
 
         if not ret_dict:
@@ -224,13 +256,27 @@ class RestrictedAdditiveInstance:
             raise TypeError(f"Expected loaded data to be a dict, got {type(data).__name__}.")
 
         new_instance = RestrictedAdditiveInstance()
-        new_instance.graph.from_hif(load_data["graph_data"])
-        new_instance.num_items = load_data["num_items"]
-        new_instance.num_items_ever_added = load_data["num_items_ever_added"]
-        new_instance.mms_were_manually_provided = load_data["mms_were_manually_provided"]
+
+        # JSON keys are always strings, so we need to convert itemIDs back to integers for the graph data.
+        graph_data = data["graph_data"]
+        for edge in graph_data.get("edges", []):
+            attrs = edge.get("attrs", {})
+            edge["attrs"] = {int(item_id): item_data for item_id, item_data in attrs.items()}
+
+        new_instance.graph.from_hif(graph_data)
+
+        # HypergraphDB can't handle loading single agent edges.
+        # On save we use an agent 0 to force them into two-agent edges.
+        # Now we need to remove agent 0 and replace any edges that contain it.
+        if 0 in new_instance.graph.all_v:
+            new_instance.clear_agent_0_save_load_workaround()
+        
+        new_instance.num_items = data["num_items"]
+        new_instance.num_items_ever_added = data["num_items_ever_added"]
+        new_instance.mms_were_manually_provided = data["mms_were_manually_provided"]
 
         # mark as completed and re-create item heaps
-        if load_data["complete"]:
+        if data["complete"]:
             new_instance.mark_completed()
 
         return new_instance 

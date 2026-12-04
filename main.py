@@ -4,8 +4,10 @@ import random
 from pathlib import Path
 from datetime import datetime
 import json
-from typing import Dict, List
+from typing import Dict, List, Any, Optional
 import MMS
+from concurrent.futures import ProcessPoolExecutor
+import os
 import pandas as pd
 
 # Helper to print warnings in yellow
@@ -117,7 +119,8 @@ def user_input_instance_template():
 
     return instance_template
 
-def generate_instance(instance_template:Dict[str]):
+def generate_instance(instance_template:Dict[str, Any], seed:int) -> RestrictedAdditiveInstance:
+    random.seed(seed)
 
     ra_instance = RestrictedAdditiveInstance()
     for agentID in range(instance_template["num_agents"]):
@@ -175,77 +178,259 @@ def user_input_allocation_selection():
 
     return user_selected, seed
 
+def user_input_run_mode() -> str:
+    while True:
+        selection = input(
+            "Choose an experiment mode:\n"
+            "[1] Create a new experiment\n"
+            "[2] Re-run instances from a previous experiment\n"
+        )
+        if selection == "1":
+            return "new"
+        if selection == "2":
+            return "rerun"
+        print(yellow("Invalid selection. Please enter 1 or 2."))
+
+def select_previous_experiment(experiments_dir:Path) -> Path:
+    previous_experiments = sorted(
+        path
+        for path in experiments_dir.glob("run_*")
+        if path.is_dir() and (path / "instance_template.json").is_file()
+    )
+    if not previous_experiments:
+        raise FileNotFoundError(
+            f"No previous experiments with instance_template.json found in {experiments_dir}."
+        )
+
+    print("Select a previous experiment:")
+    for index, experiment in enumerate(previous_experiments, start=1):
+        print(f"[{index}] {experiment.name}")
+
+    while True:
+        selection = input("Enter the experiment number: ")
+        try:
+            selected_index = int(selection)
+        except ValueError:
+            print(yellow("Please enter a listed experiment number."))
+            continue
+
+        if 1 <= selected_index <= len(previous_experiments):
+            return previous_experiments[selected_index - 1]
+        print(yellow("Please enter a listed experiment number."))
+
+def get_available_instance_numbers(experiment_dir:Path) -> List[int]:
+    instance_dir = experiment_dir / "instances"
+    instance_numbers = []
+    for path in instance_dir.glob("instance_*.json"):
+        number_text = path.stem[len("instance_"):]
+        if number_text.isdecimal() and int(number_text) > 0:
+            instance_numbers.append(int(number_text))
+    return sorted(set(instance_numbers))
+
+def parse_instance_selection(selection:str, available_numbers:List[int]) -> List[int]:
+    if selection.strip().lower() == "all":
+        return sorted(set(available_numbers))
+
+    selected_numbers = set()
+    for part in selection.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("Enter instance numbers separated by commas.")
+
+        if "-" in part:
+            range_parts = part.split("-")
+            if len(range_parts) != 2 or not all(value.isdecimal() for value in range_parts):
+                raise ValueError(f"Invalid instance range: {part}")
+            start, end = map(int, range_parts)
+            if start < 1:
+                raise ValueError("Instance numbers must be positive.")
+            if start > end:
+                raise ValueError(f"Instance range must be ascending: {part}")
+            matching_numbers = {
+                number for number in available_numbers if start <= number <= end
+            }
+            if len(matching_numbers) != end - start + 1:
+                raise ValueError(f"Instance range includes unavailable numbers: {part}")
+            selected_numbers.update(matching_numbers)
+        else:
+            if not part.isdecimal():
+                raise ValueError(f"Invalid instance number: {part}")
+            instance_number = int(part)
+            if instance_number < 1:
+                raise ValueError("Instance numbers must be positive.")
+            selected_numbers.add(instance_number)
+
+    unavailable_numbers = selected_numbers.difference(available_numbers)
+    if unavailable_numbers:
+        unavailable_list = ", ".join(map(str, sorted(unavailable_numbers)))
+        raise ValueError(f"Instance(s) not found in this experiment: {unavailable_list}")
+
+    return sorted(selected_numbers)
+
+def user_input_instance_selection(available_numbers:List[int]) -> List[int]:
+    print(f"Available instance numbers: {', '.join(map(str, available_numbers))}")
+    while True:
+        selection = input(
+            "Enter 'all' or instance numbers/ranges separated by commas "
+            "(e.g. 1,3-5): "
+        )
+        try:
+            return parse_instance_selection(selection, available_numbers)
+        except ValueError as error:
+            print(yellow(str(error)))
+
+def load_instance_template(experiment_dir:Path) -> Dict[str, Any]:
+    with open(experiment_dir / "instance_template.json", "r", encoding="utf-8") as f:
+        experiment_info = json.load(f)
+
+    if not isinstance(experiment_info, dict):
+        raise ValueError("Previous experiment template must contain a JSON object.")
+
+    metadata_keys = {
+        "num_instances",
+        "allocation_algorithm",
+        "allocation_seed",
+        "source_experiment",
+        "selected_instances",
+    }
+    return {
+        key: value
+        for key, value in experiment_info.items()
+        if key not in metadata_keys
+    }
+
+def create_run_directory(experiments_dir:Path) -> Path:
+    experiments_dir.mkdir(parents=True, exist_ok=True)
+    run_name = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+    run_dir = experiments_dir / run_name
+    suffix = 1
+    while run_dir.exists():
+        run_dir = experiments_dir / f"{run_name}_{suffix}"
+        suffix += 1
+
+    run_dir.mkdir()
+    (run_dir / "instances").mkdir()
+    return run_dir
+
+def run_one_instance(args:tuple[int, Dict[str, Any], str, int, Path, Optional[Path]]) -> Dict[str, Any]:
+    instance_number, template, algorithm, allocation_seed, run_dir, source_run_dir = args
+    print(f"Preparing instance {instance_number}...")
+
+    instance_start_time = datetime.now()
+
+    instance_seed = template["seed"] + instance_number - 1
+    if source_run_dir is None:
+        instance = generate_instance(template, instance_seed)
+    else:
+        # Make sure to load from file instaed of re-generating to preserve any MMS calcutations.
+        # Also helps with reproducibility if the instance generation was changed.
+        instance_file = source_run_dir / "instances" / f"instance_{instance_number}.json"
+        instance = RestrictedAdditiveInstance.load(load_path=instance_file)
+
+    # Save because allocation messes with the internal data.
+    instance_data = instance.save(ret_dict=True)
+
+    print(f"\t\tRunning allocation for instance {instance_number}...")
+
+    # seed for allocation
+    current_allocation_seed = allocation_seed + instance_number - 1
+    # run the chosen allocation algorithm
+    if algorithm == "Random Pick":
+        allocation, agent_values = TraversalAllocation.random_pick_traversal_allocation(instance, current_allocation_seed)
+    else:
+        raise ValueError("Error in allocation selection. Please check implementations.")
+    
+    print(f"\t\tEvaluating instance {instance_number}...")
+    
+    instance = RestrictedAdditiveInstance.load(load_data=instance_data)
+    allocation_stats = TraversalAllocation.allocation_stats(allocation, agent_values, instance)
+
+    filename = run_dir / "instances" / f"instance_{instance_number}.json"
+    instance.save(save_dir=filename)
+    print(f"\t\tSaved instance {instance_number} to {filename}.")
+
+    instance_end_time = datetime.now()
+    instance_duration = (instance_end_time - instance_start_time).total_seconds()
+    print(f"Instance {instance_number} completed in {instance_duration:.2f} seconds.")
+
+    return {
+        "instance_number": instance_number,
+        "instance_duration_seconds": instance_duration,
+        "instance_seed": instance_seed,
+        "allocation_algorithm": algorithm,
+        "allocation_seed": current_allocation_seed,
+        "num_agents": template["num_agents"],
+        "num_items": instance.num_items,
+        **allocation_stats,
+    }
 
 if __name__ == "__main__":
-    num_instances = user_input_num_instances()
-    instance_template = user_input_instance_template()
+    experiments_dir = Path("experiments")
+    run_mode = user_input_run_mode()
+    source_run_dir = None
+
+    if run_mode == "new":
+        num_instances = user_input_num_instances()
+        instance_template = user_input_instance_template()
+        instance_numbers = list(range(1, num_instances + 1))
+    else:
+        source_run_dir = select_previous_experiment(experiments_dir)
+        available_numbers = get_available_instance_numbers(source_run_dir)
+        if not available_numbers:
+            raise FileNotFoundError(
+                f"No instance JSON files found in {source_run_dir / 'instances'}."
+            )
+        instance_numbers = user_input_instance_selection(available_numbers)
+        if not instance_numbers:
+            raise ValueError("Select at least one instance to re-run.")
+        instance_template = load_instance_template(source_run_dir)
+        num_instances = len(instance_numbers)
+
     algorithm_selection, allocation_seed = user_input_allocation_selection()
 
-    run_dir = Path("experiments") / datetime.now().strftime("run_%Y%m%d_%H%M%S")
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "instances").mkdir(parents=True, exist_ok=True)
+    run_dir = create_run_directory(experiments_dir)
 
     # Save all user input to a file for later reference
     with open(run_dir / "instance_template.json", "w") as f:
-        experiment_info = {}
-        experiment_info["num_instances"] = num_instances
+        experiment_info = {
+            "num_instances": num_instances,
+            "allocation_algorithm": algorithm_selection,
+            "allocation_seed": allocation_seed,
+        }
+        if source_run_dir is not None:
+            experiment_info["source_experiment"] = source_run_dir.name
+            experiment_info["selected_instances"] = instance_numbers
+
         experiment_info.update(instance_template)
+
         json.dump(experiment_info, f, indent=4)
 
-    instance_allocation_stats = {
-        "instance_seed": [],
-        "allocation_algorithm": [],
-        "allocation_seed": [],
-        "num_agents": [],
-        "num_items": [],
-        "num_proportional_share": [],
-        "num_MMS": [],
-        "fraction_met_proportional_share": [],
-        "fraction_met_MMS": []
-    }
+    # If one instance selected, show to user and then run as normal to still collect stats.
+    if num_instances == 1:
+        instance = generate_instance(instance_template, instance_template["seed"])
+        
+        viewer = HypergraphViewer(instance.graph)
+        viewer.start_server(open_browser=False)
+        input("Press Enter to stop the server...")
+        viewer.stop_server()
 
-    for i in range(num_instances):
-        print(f"Generating instance {i+1} of {num_instances}...")
+    # Run instances in parallel
+    jobs = (
+        (
+            instance_number,
+            instance_template,
+            algorithm_selection,
+            allocation_seed,
+            run_dir,
+            source_run_dir,
+        )
+        for instance_number in instance_numbers
+    )
 
-        # Set seed instance-wide for reproducibility
-        random.seed(instance_template["seed"] + i)
-        instance = generate_instance(instance_template)
+    # Set workers to CPUs - 1 (min of 1) to avoid overloading the system
+    workers = max(min(num_instances, os.cpu_count() - 1), 1)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        rows = list(pool.map(run_one_instance, jobs, chunksize=1))
 
-        # Save because allocation messes with the internal data.
-        instance_data = instance.save(ret_dict=True)
-
-        # seed for allocation
-        current_allocation_seed = allocation_seed + i
-        if algorithm_selection == "Random Pick":
-            allocation, agent_values = TraversalAllocation.random_pick_traversal_allocation(instance, current_allocation_seed)
-        else:
-            raise ValueError("Error in allocation selection. Please check implementations.")
-        print(f"\t\tEvaluating instance {i+1}...")
-
-        instance = RestrictedAdditiveInstance.load(load_data=instance_data)
-        allocation_stats = TraversalAllocation.allocation_stats(allocation, agent_values, instance)
-
-        instance_allocation_stats["instance_seed"].append(instance_template["seed"] + i)
-        instance_allocation_stats["allocation_algorithm"].append(algorithm_selection)
-        instance_allocation_stats["allocation_seed"].append(current_allocation_seed)
-        instance_allocation_stats["num_agents"].append(instance_template["num_agents"])
-        instance_allocation_stats["num_items"].append(instance.num_items)
-        instance_allocation_stats["num_proportional_share"].append(allocation_stats["num_proportional_share"])
-        instance_allocation_stats["num_MMS"].append(allocation_stats["num_MMS"])
-        instance_allocation_stats["fraction_met_proportional_share"].append(allocation_stats["fraction_met_proportional_share"])
-        instance_allocation_stats["fraction_met_MMS"].append(allocation_stats["fraction_met_MMS"])
-
-        print(f"\t\tInstance {i+1} analysis done.")
-
-        filename = run_dir / "instances" / f"instance_{i+1}.json"
-        instance.save(save_dir=filename)
-        print(f"\t\tSaved instance {i+1} to {filename}.") 
-
-        if num_instances == 1:
-            viewer = HypergraphViewer(instance.graph)
-            viewer.start_server(open_browser=False)
-            input("Press Enter to stop the server...")
-            viewer.stop_server()
-
-    df = pd.DataFrame(instance_allocation_stats)
+    df = pd.DataFrame(rows)
     df.to_csv(str(run_dir / "allocation stats.csv"))
