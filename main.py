@@ -6,7 +6,7 @@ from datetime import datetime
 import json
 from typing import Dict, List, Any, Optional
 import MMS
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import os
 import pandas as pd
 
@@ -227,9 +227,20 @@ def get_available_instance_numbers(experiment_dir:Path) -> List[int]:
             instance_numbers.append(int(number_text))
     return sorted(set(instance_numbers))
 
-def parse_instance_selection(selection:str, available_numbers:List[int]) -> List[int]:
+def parse_instance_selection(selection:str, available_numbers:List[int], experiment_dir:Path) -> List[int]:
     if selection.strip().lower() == "all":
         return sorted(set(available_numbers))
+    elif selection.strip().lower() == "retry mms":
+        # Load the allocation stats to find instances that did not meet MMS
+        allocation_stats_path = experiment_dir / "allocation stats.csv"
+        if not allocation_stats_path.is_file():
+            raise FileNotFoundError(
+                f"No allocation stats found in {experiment_dir}. Cannot retry MMS."
+            )
+        df = pd.read_csv(allocation_stats_path)
+        num_agents = load_instance_template(experiment_dir)["num_agents"]
+        instances_not_met_MMS = df[df["num_MMS"] < num_agents]
+        return sorted(set(instances_not_met_MMS["instance_number"].tolist()))
 
     selected_numbers = set()
     for part in selection.split(","):
@@ -267,15 +278,15 @@ def parse_instance_selection(selection:str, available_numbers:List[int]) -> List
 
     return sorted(selected_numbers)
 
-def user_input_instance_selection(available_numbers:List[int]) -> List[int]:
+def user_input_instance_selection(available_numbers:List[int], experiment_dir:Path) -> List[int]:
     print(f"Available instance numbers: {', '.join(map(str, available_numbers))}")
     while True:
         selection = input(
-            "Enter 'all' or instance numbers/ranges separated by commas "
+            "Enter 'all' 'retry MMS' or instance numbers/ranges separated by commas "
             "(e.g. 1,3-5): "
         )
         try:
-            return parse_instance_selection(selection, available_numbers)
+            return parse_instance_selection(selection, available_numbers, experiment_dir)
         except ValueError as error:
             print(yellow(str(error)))
 
@@ -351,7 +362,7 @@ def run_one_instance(args:tuple[int, Dict[str, Any], str, int, Path, Optional[Pa
 
     instance_end_time = datetime.now()
     instance_duration = (instance_end_time - instance_start_time).total_seconds()
-    print(f"Instance {instance_number} completed in {instance_duration:.2f} seconds.")
+    print(f"\t\tInstance {instance_number} completed in {instance_duration:.2f} seconds.")
 
     return {
         "instance_number": instance_number,
@@ -380,7 +391,7 @@ if __name__ == "__main__":
             raise FileNotFoundError(
                 f"No instance JSON files found in {source_run_dir / 'instances'}."
             )
-        instance_numbers = user_input_instance_selection(available_numbers)
+        instance_numbers = user_input_instance_selection(available_numbers, source_run_dir)
         if not instance_numbers:
             raise ValueError("Select at least one instance to re-run.")
         instance_template = load_instance_template(source_run_dir)
@@ -428,9 +439,58 @@ if __name__ == "__main__":
     )
 
     # Set workers to CPUs - 1 (min of 1) to avoid overloading the system
-    workers = max(min(num_instances, os.cpu_count() - 1), 1)
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        rows = list(pool.map(run_one_instance, jobs, chunksize=1))
+    workers = max(min(num_instances, os.cpu_count() or 1), 1)
+    stats_path = run_dir / "allocation stats.csv"
+    error_log_path = run_dir / "errors.log"
+    rows_written = 0
+    pending_rows = []
 
-    df = pd.DataFrame(rows)
-    df.to_csv(str(run_dir / "allocation stats.csv"))
+    batch_size = 5  # Number of rows to write to CSV at once
+
+    with error_log_path.open("w", encoding="utf-8") as error_log:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(run_one_instance, job): job[0]
+                for job in jobs
+            }
+
+            for future in as_completed(futures):
+                instance_number = futures[future]
+                try:
+                    row = future.result()
+                except Exception as error:
+                    error_log.write(
+                        f"Instance {instance_number} failed: "
+                        f"{type(error).__name__}: {error}\n"
+                    )
+                    error_log.flush()
+                    print(
+                        f"Instance {instance_number} failed; "
+                        f"see {error_log_path} for details."
+                    )
+                    continue
+
+                pending_rows.append(row)
+                if len(pending_rows) == batch_size:
+                    batch = pd.DataFrame(
+                        pending_rows,
+                        index=range(rows_written, rows_written + len(pending_rows)),
+                    )
+                    batch.to_csv(
+                        str(stats_path),
+                        mode="a",
+                        header=rows_written == 0,
+                    )
+                    rows_written += len(pending_rows)
+                    pending_rows.clear()
+
+            if pending_rows:
+                batch = pd.DataFrame(
+                    pending_rows,
+                    index=range(rows_written, rows_written + len(pending_rows)),
+                )
+                batch.to_csv(
+                    str(stats_path),
+                    mode="a",
+                    header=rows_written == 0,
+                )

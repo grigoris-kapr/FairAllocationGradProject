@@ -79,7 +79,7 @@ bool AdditiveMMSSolver::can_partition(
 
 // Calculate the MMS for an agent using additive valuation function.
 // num_agents: how many agents are competing for these items, i.e. how many bundles to make 
-// num_items: how many items are there
+// num_items: how many items are there in total
 // item_values: the values of the items, must be >=0, array must contain exactly num_items elements
 int AdditiveMMSSolver::mms_additive() {
     // Check requirements
@@ -98,44 +98,62 @@ int AdditiveMMSSolver::mms_additive() {
         } 
         return min;
     }
+    unsigned long long total_items_value = 0;
+    for(int i=0; i<num_items; i++) { total_items_value += item_values[i]; }
+    if(num_agents == 1) {
+        return total_items_value;
+    }
+
+    // sort array in descending order for better pruning
+    std::sort(item_values, item_values + num_items, std::greater<unsigned long long>());
 
     // Filter out items of value higher than the proportional share, allocating 1 per bundle.
     // If we allocate these items, the proportional share will go down. 
     // Since this is a single linear scan of all items, it's worth running this code in a loop.
 
-    int num_items_before_allocation; // used to see if any were allocated and to cycle over all items
-    unsigned long long total_items_value = 0;
-    for(int i=0; i<num_items; i++) { total_items_value += item_values[i]; }
+    bool allocated_items_this_pass; // used to see if any were allocated and to check new proportional share
     unsigned long long proportional_share;
 
+    // The array is already sorted and we allocate the biggest items so as some of them are
+    // allocated to a bundle we reduce the effective array size by incrementing the start index.
+    int array_start_idx = 0;
+
     do {
-        num_items_before_allocation = num_items;
+        allocated_items_this_pass = false;
         proportional_share = total_items_value / num_agents;
         //std::printf("Proportional Share of the instance: %llu\n", proportional_share);
         //std::printf("\t Num agents:%d \t Num items: %d\n", num_agents, num_items);
 
-        for(int i=0; i<num_items; i++) { 
+        for(int i=array_start_idx; (i < num_items && num_agents > 0); i++) { 
             // Allocate any item of value higher than the proportional share to a bundle and 
             // reduce number of bundles and number of items by 1.
             if(item_values[i] >= proportional_share) {
                 //std::printf("allocating item %d with value %llu\n", i, item_values[i]);
+
+                // mark this as true to loop again for new proportional share
+                allocated_items_this_pass = true;
+
+                // do the allocation
                 num_agents--;
-                unsigned long long temp_val = item_values[i];
-                item_values[i] = item_values[num_items-1];
-                item_values[num_items-1] = temp_val;
-                num_items--;
+                array_start_idx++;
 
                 // Also keep track of total value for subsequent loops 
                 // by subtracting the value of the item just allocated
-                total_items_value -= item_values[num_items];
-
-                // After a swap, end of array contains the item we just checked off 
-                // and position i contains an unchecked item. 
-                // Therefore loop runs until num_items and we reduce i by 1 if we just swapped something
+                total_items_value -= item_values[i];
+            }
+            else {
+                // Since the items are sorted in descending order, if we encounter an item with
+                // value smaller than the proportional share we can break from the inner loop.
+                break;
             }
         }
-    } while(num_items_before_allocation != num_items); 
+    } while(allocated_items_this_pass && num_agents > 0); 
 
+    // If we have allocated items to every bundle, then we can meet at least the last proportional share.
+    // Since it is always that MMS <= PS and in this case MMS >= PS, we have that MMS == PS.
+    if(num_agents == 0) {
+        return proportional_share;
+    }
 
     //std::printf("Finished PS trick!\n");
     // Can I do any more tricks???
@@ -143,9 +161,6 @@ int AdditiveMMSSolver::mms_additive() {
 
 
     // Brute force the rest with binary search
-
-    // sort array in descending order for better pruning
-    std::sort(item_values, item_values + num_items, std::greater<unsigned long long>());
 
     unsigned long long low = item_values[num_items-1];
     unsigned long long high = total_items_value / num_agents; // proportional_share may be out of date right now
@@ -159,7 +174,7 @@ int AdditiveMMSSolver::mms_additive() {
         unsigned long long sums[num_agents]; 
         for(int i=0; i<num_agents; i++) sums[i] = 0;
 
-        if ( can_partition(0, sums, mid, total_items_value) ) {
+        if ( can_partition(array_start_idx, sums, mid, total_items_value) ) {
             //std::printf("T\n");
             low = mid + 1; 
             best_mms = mid;
@@ -171,5 +186,4 @@ int AdditiveMMSSolver::mms_additive() {
 
     return best_mms;
 
-    
 }
